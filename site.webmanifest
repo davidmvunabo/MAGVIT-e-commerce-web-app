@@ -1,0 +1,21 @@
+{
+  "name": "Ets. la grace | AGROVET",
+  "short_name": "AGROVET",
+  "description": "Pharmacie Vétérinaire - Gestion professionnelle de votre pharmacie vétérinaire",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#1B7F37",
+  "theme_color": "#1B7F37",
+  "icons": [
+    {
+      "src": "favicon.ico",
+      "sizes": "32x32",
+      "type": "image/x-icon"
+    },
+    {
+      "src": "favicon.png",
+      "sizes": "32x32",
+      "type": "image/png"
+    }
+  ]
+}

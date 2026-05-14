@@ -1,0 +1,164 @@
+<?php
+require_once 'functions.php';
+requireLogin();
+
+// Vérifier que l'utilisateur est admin ou pharmacien
+if (!hasRole('admin') && !hasRole('pharmacist')) {
+    echo json_encode(['success' => false, 'message' => 'Accès non autorisé']);
+    exit;
+}
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !isset($_POST['order_id'])) {
+    echo json_encode(['success' => false, 'message' => 'Données invalides']);
+    exit;
+}
+
+$order_id = intval($_POST['order_id']);
+$pdo = getDB();
+
+try {
+    // Démarrer la transaction
+    $pdo->beginTransaction();
+
+    // Récupérer les détails de la commande
+    $stmt = $pdo->prepare("
+        SELECT c.*, l.id as livraison_id
+        FROM commandes_client c
+        LEFT JOIN livraison l ON c.id = l.commande_id
+        WHERE c.id = ?
+    ");
+    $stmt->execute([$order_id]);
+    $commande = $stmt->fetch();
+
+    if (!$commande) {
+        throw new Exception('Commande non trouvée');
+    }
+
+    if ($commande['statut'] !== 'en_livraison') {
+        throw new Exception('La commande n\'est pas en cours de livraison');
+    }
+
+    // Récupérer les détails de la commande (produits commandés)
+    $stmt = $pdo->prepare("
+        SELECT dc.*, m.nom, m.prix_detail, m.prix_gros
+        FROM details_commande dc
+        JOIN medicaments m ON dc.id_medicament = m.id
+        WHERE dc.id_commande = ?
+    ");
+    $stmt->execute([$order_id]);
+    $details_commande = $stmt->fetchAll();
+
+    if (empty($details_commande)) {
+        throw new Exception('Aucun détail de commande trouvé');
+    }
+
+    // Calculer le total
+    $total = 0;
+    foreach ($details_commande as $detail) {
+        $prix = ($detail['type_prix'] === 'gros') ? $detail['prix_gros'] : $detail['prix_detail'];
+        $total += $prix * $detail['quantite'];
+    }
+
+    // Insérer la vente
+    $stmt = $pdo->prepare("
+        INSERT INTO ventes (
+            nom_acheteur, total_usd, user_id, type_paiement, statut_paiement,
+            date_vente, mode_livraison
+        ) VALUES (?, ?, ?, 'maintenant', 'paye', NOW(), 'livraison')
+    ");
+    $stmt->execute([
+        $commande['client_nom'] . ' ' . $commande['client_prenom'],
+        $total,
+        $_SESSION['user_id'],
+    ]);
+    $vente_id = $pdo->lastInsertId();
+
+    // Insérer les détails de vente et mettre à jour le stock
+    foreach ($details_commande as $detail) {
+        $prix = ($detail['type_prix'] === 'gros') ? $detail['prix_gros'] : $detail['prix_detail'];
+
+        // Récupérer le prix d'achat le plus récent
+        $stmt_pa = $pdo->prepare("
+            SELECT prix_achat FROM prix_achat
+            WHERE id_medicament = ?
+            ORDER BY date_ajout DESC LIMIT 1
+        ");
+        $stmt_pa->execute([$detail['id_medicament']]);
+        $prix_achat = $stmt_pa->fetchColumn() ?: 0;
+
+        // Insérer le détail de vente
+        $stmt = $pdo->prepare("
+            INSERT INTO details_vente (
+                id_vente, id_medicament, qte_vendue, prix_au_moment,
+                prix_achat, type_prix
+            ) VALUES (?, ?, ?, ?, ?, ?)
+        ");
+        $stmt->execute([
+            $vente_id,
+            $detail['id_medicament'],
+            $detail['quantite'],
+            $prix,
+            $prix_achat,
+            $detail['type_prix']
+        ]);
+
+        // Mettre à jour le stock
+        $stmt = $pdo->prepare("
+            UPDATE medicaments
+            SET qte_stock = qte_stock - ?
+            WHERE id = ?
+        ");
+        $stmt->execute([$detail['quantite'], $detail['id_medicament']]);
+
+        // Enregistrer le mouvement de stock
+        $stmt = $pdo->prepare("
+            INSERT INTO mouvements_stock (
+                id_medicament, type_mouvement, quantite, motif, user_id
+            ) VALUES (?, 'sortie', ?, ?, ?)
+        ");
+        $stmt->execute([
+            $detail['id_medicament'],
+            $detail['quantite'],
+            'Vente livraison #' . $vente_id,
+            $_SESSION['user_id']
+        ]);
+    }
+
+    // Marquer la livraison comme terminée
+    if ($commande['livraison_id']) {
+        $stmt = $pdo->prepare("
+            UPDATE livraison
+            SET statut = 'livree', date_livraison = NOW()
+            WHERE id = ?
+        ");
+        $stmt->execute([$commande['livraison_id']]);
+    }
+
+    // Marquer la commande comme livrée
+    $stmt = $pdo->prepare("
+        UPDATE commandes_client
+        SET statut = 'livree', date_livraison = NOW()
+        WHERE id = ?
+    ");
+    $stmt->execute([$order_id]);
+
+    // Valider la transaction
+    $pdo->commit();
+
+    // Envoyer email de confirmation si nécessaire
+    sendSaleEmail($vente_id, $pdo);
+
+    echo json_encode([
+        'success' => true,
+        'message' => 'Livraison terminée et vente enregistrée avec succès',
+        'receipt_url' => 'receipt.php?vente_id=' . $vente_id
+    ]);
+
+} catch (Exception $e) {
+    $pdo->rollBack();
+    echo json_encode([
+        'success' => false,
+        'message' => 'Erreur lors de la finalisation de la livraison: ' . $e->getMessage()
+    ]);
+}
+?>
